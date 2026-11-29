@@ -4,14 +4,19 @@ import {
   AiClientCallback, 
   VmStartMessage, 
   RawVmMessage,
-  AmdDecision 
+  AmdDecision,
+  AmdStatus,
+  AmdLabel,
+  AiMessageType,
+  OutboundResponse,
+  OutboundResponseMode
 } from './ai.type';
 
 export class AiClient {
   private ws: WebSocket | null = null;
   private baseUrl: string;
   private channelName?: string;
-  private outboundResponse: 'agent' | 'ai';
+  private outboundResponse: OutboundResponse;
   private callbacks: AiClientCallback;
   private isConnected: boolean = false;
   private earlyQueue: Buffer[] = []; // Buffer penampung chunk audio selama TLS handshake
@@ -21,7 +26,7 @@ export class AiClient {
     baseUrl: string, 
     channelOrCallbacks?: string | AiClientCallback, 
     callbacks?: AiClientCallback,
-    outboundResponse: 'agent' | 'ai' = 'agent'
+    outboundResponse: OutboundResponse = OutboundResponseMode.AGENT
   ) {
     this.baseUrl = baseUrl;
     this.outboundResponse = outboundResponse;
@@ -37,7 +42,7 @@ export class AiClient {
     }
   }
 
-  public setOutboundResponse(response: 'agent' | 'ai'): void {
+  public setOutboundResponse(response: OutboundResponse): void {
     this.outboundResponse = response;
   }
 
@@ -197,7 +202,7 @@ export class AiClient {
       const label = String(msg.label || '').toUpperCase();
       const noAudio = msg.no_audio === true;
 
-      if (mType === 'vm_start') {
+      if (mType === AiMessageType.VM_START) {
         if (this.callbacks.onStart) {
           this.callbacks.onStart(msg as VmStartMessage);
         }
@@ -205,12 +210,24 @@ export class AiClient {
       }
 
       let decision: AmdDecision | null = null;
-      if (status === 'HUMAN' || label === 'LIVE_HUMAN' || label === 'HUMAN') {
-        decision = 'HUMAN';
-      } else if (noAudio || label === 'NOTHING' || status === 'NOTHING') {
-        decision = 'NOTHING';
-      } else if (status === 'MACHINE' || label === 'VOICEMAIL' || label === 'MACHINE') {
-        decision = 'MACHINE';
+      if (
+        status === AmdStatus.HUMAN || 
+        label === AmdLabel.LIVE_HUMAN || 
+        label === AmdLabel.HUMAN
+      ) {
+        decision = AmdDecision.HUMAN;
+      } else if (
+        noAudio || 
+        label === AmdLabel.NOTHING || 
+        status === AmdStatus.NOTHING
+      ) {
+        decision = AmdDecision.NOTHING;
+      } else if (
+        status === AmdStatus.MACHINE || 
+        label === AmdLabel.VOICEMAIL || 
+        label === AmdLabel.MACHINE
+      ) {
+        decision = AmdDecision.MACHINE;
       }
 
       if (decision && this.callbacks.onDecision) {

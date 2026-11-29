@@ -2,7 +2,17 @@
 import { AudioSocketSession } from '../audiosocket/audiosocket.type';
 import { AiClient } from '../ai/aiClient';
 import { AmiClient } from '../ami/amiClient';
-import { AmdDecision, RawVmMessage, VmStartMessage } from '../ai/ai.type';
+import { 
+  AmdDecision, 
+  AmdStatus,
+  AmdLabel,
+  AiMessageType,
+  CallStatusEvent,
+  OutboundResponse,
+  OutboundResponseMode,
+  RawVmMessage, 
+  VmStartMessage 
+} from '../ai/ai.type';
 import { AudioSocketServer } from '../audiosocket/audiosocketServer';
 import { AudioResampler } from '../utils/audioResampler';
 import { Logger } from '../logger/logger';
@@ -17,7 +27,7 @@ export class CallSession {
   public callerId?: string;
   public phone?: string;
   public isCustomerHangup: boolean = false;
-  public outboundResponse: 'agent' | 'ai' = 'agent';
+  public outboundResponse: OutboundResponse = OutboundResponseMode.AGENT;
 
   private session: AudioSocketSession;
   private aiClient: AiClient;
@@ -44,7 +54,7 @@ export class CallSession {
     channel: string | undefined,
     uniqueid: string | undefined,
     onEnd: (uuid: string) => void,
-    outboundResponse: 'agent' | 'ai' = 'agent',
+    outboundResponse: OutboundResponse = OutboundResponseMode.AGENT,
     callerId?: string,
     phone?: string
   ) {
@@ -159,7 +169,7 @@ export class CallSession {
     }
   }
 
-  public setOutboundResponse(response: 'agent' | 'ai'): void {
+  public setOutboundResponse(response: OutboundResponse): void {
     if (this.outboundResponse !== response) {
       this.log.info(`🔄 Update OUTBOUND_RESPONSE: ${this.outboundResponse} -> ${response}`);
       this.outboundResponse = response;
@@ -186,16 +196,16 @@ export class CallSession {
     const conf = raw.confidence || raw.p_live_human || raw.p_voicemail || '';
     const confStr = conf ? ` (conf: ${conf})` : '';
 
-    if (decision === 'HUMAN') {
+    if (decision === AmdDecision.HUMAN) {
       if (!this.hasSentHumanEvent) {
         this.hasSentHumanEvent = true;
         this.log.info(`👤 [DETEKSI] = HUMAN${confStr}! Mode: ${this.outboundResponse.toUpperCase()}`);
 
-        if (this.outboundResponse === 'agent') {
+        if (this.outboundResponse === OutboundResponseMode.AGENT) {
           // MODE AGENT: Transfer nasabah ke agen manusia melalui dialer Asterisk
           this.log.info(`👥 [MODE AGENT] Menghubungkan nasabah ke Agen Manusia...`);
           this.hasDecided = true;
-          this.ami.sendUserEvent(this.taskId, 'HUMAN', `HUMAN_DETECTED${confStr}`, this.channel);
+          this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`, this.channel);
           this.server.closeSocket(this.session);
           this.destroy('Transferred to Human Agent');
           return;
@@ -203,24 +213,24 @@ export class CallSession {
           // MODE AI: Pure AI Voicebot - nasabah mengobrol penuh dengan bot AI
           this.log.info(`🤖 [MODE AI] Nasabah terhubung dengan Pure AI Bot. Melanjutkan percakapan dua arah...`);
           // Format payload AMI tanpa Channel agar Asterisk tidak me-redirect / menutup channel audio
-          this.ami.sendUserEvent(this.taskId, 'HUMAN', `HUMAN_DETECTED${confStr}`);
+          this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`);
           // PENTING: Socket & channel Asterisk TIDAK ditutup agar bot AI terus berbicara dua arah
           return;
         }
       }
       return;
-    } else if (decision === 'NOTHING') {
+    } else if (decision === AmdDecision.NOTHING) {
       this.hasDecided = true;
       this.log.info(`🔇 Result: NOTHING (Silence) -> Terminating call.`);
-      this.ami.sendUserEvent(this.taskId, 'NOTHING', 'NO_AUDIO_DETECTED');
+      this.ami.sendUserEvent(this.taskId, AmdDecision.NOTHING, 'NO_AUDIO_DETECTED');
       this.server.closeSocket(this.session);
       if (this.channel) {
         this.ami.hangup(this.channel, 16);
       }
-    } else if (decision === 'MACHINE') {
+    } else if (decision === AmdDecision.MACHINE) {
       this.hasDecided = true;
       this.log.info(`📼 Result: MACHINE / VOICEMAIL${confStr} -> Terminating call.`);
-      this.ami.sendUserEvent(this.taskId, 'MACHINE', `VOICEMAIL_DETECTED${confStr}`);
+      this.ami.sendUserEvent(this.taskId, AmdDecision.MACHINE, `VOICEMAIL_DETECTED${confStr}`);
       this.server.closeSocket(this.session);
       if (this.channel) {
         this.ami.hangup(this.channel, 16);
@@ -318,14 +328,14 @@ export class CallSession {
   /**
    * Mengirim event status panggilan (ringing, up, hangup) ke server AI
    */
-  public sendCallStatus(status: 'ringing' | 'up' | 'hangup', cause?: string, reason?: string): void {
-    if (status === 'hangup') {
+  public sendCallStatus(status: CallStatusEvent | 'ringing' | 'up' | 'hangup', cause?: string, reason?: string): void {
+    if (status === CallStatusEvent.HANGUP || status === 'hangup') {
       if (this.hasSentHangupStatus) return;
       this.hasSentHangupStatus = true;
     }
 
     const payload: Record<string, any> = {
-      event: 'call_status',
+      event: AiMessageType.CALL_STATUS,
       status,
       task_id: String(this.taskId),
       channel: this.channel || '',
@@ -334,7 +344,7 @@ export class CallSession {
       outbound_response: this.outboundResponse
     };
 
-    if (status === 'hangup') {
+    if (status === CallStatusEvent.HANGUP || status === 'hangup') {
       payload.cause = cause || '16';
       payload.reason = reason || 'Normal Clearing';
     }

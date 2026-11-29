@@ -1,16 +1,54 @@
 // src/ai/ai.type.ts
 
-export type AmdDecision = 'HUMAN' | 'MACHINE' | 'NOTHING';
+export enum AmdDecision {
+  HUMAN = 'HUMAN',
+  MACHINE = 'MACHINE',
+  NOTHING = 'NOTHING',
+}
+
+export enum AmdStatus {
+  HUMAN = 'HUMAN',
+  MACHINE = 'MACHINE',
+  NOTHING = 'NOTHING',
+}
+
+export enum AmdLabel {
+  LIVE_HUMAN = 'LIVE_HUMAN',
+  HUMAN = 'HUMAN',
+  VOICEMAIL = 'VOICEMAIL',
+  MACHINE = 'MACHINE',
+  NOTHING = 'NOTHING',
+}
+
+export enum AiMessageType {
+  VM_START = 'vm_start',
+  RAW_VM = 'raw_vm',
+  BOT_DONE = 'bot_done',
+  CALL_STATUS = 'call_status',
+}
+
+export enum OutboundResponseMode {
+  AGENT = 'agent',
+  AI = 'ai',
+}
+
+export type OutboundResponse = 'agent' | 'ai' | OutboundResponseMode;
+
+export enum CallStatusEvent {
+  RINGING = 'ringing',
+  UP = 'up',
+  HANGUP = 'hangup',
+}
 
 export interface VmStartMessage {
-  type: 'vm_start';
+  type: 'vm_start' | AiMessageType.VM_START;
   sr?: number;
 }
 
 export interface RawVmMessage {
   type?: string;
-  status?: string;     // 'HUMAN' | 'MACHINE' | 'NOTHING'
-  label?: string;      // 'LIVE_HUMAN' | 'VOICEMAIL' | 'HUMAN' | 'NOTHING'
+  status?: string | AmdStatus;     // 'HUMAN' | 'MACHINE' | 'NOTHING'
+  label?: string | AmdLabel;      // 'LIVE_HUMAN' | 'VOICEMAIL' | 'HUMAN' | 'NOTHING'
   no_audio?: boolean;  // true -> silence / no audio
   confidence?: number | string;
   p_live_human?: number | string;

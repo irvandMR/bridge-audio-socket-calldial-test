@@ -4,6 +4,7 @@ import { AmiClient } from '../ami/amiClient';
 import { AmiEvent } from '../ami/ami.type';
 import { AudioSocketServer } from '../audiosocket/audiosocketServer';
 import { AudioSocketSession } from '../audiosocket/audiosocket.type';
+import { OutboundResponse, OutboundResponseMode } from '../ai/ai.type';
 import { CallSession } from './callSession';
 import { Logger } from '../logger/logger';
 
@@ -14,7 +15,7 @@ interface ChannelMetadata {
   exten?: string;
   state?: string;
   uniqueid?: string;
-  outboundResponse?: 'agent' | 'ai';
+  outboundResponse?: OutboundResponse;
 }
 
 export class BridgeService {
@@ -26,7 +27,7 @@ export class BridgeService {
   // Mapping Task ID & Channel
   private taskToChannel = new Map<string, string>();
   private channelToTask = new Map<string, string>();
-  private taskToOutboundResponse = new Map<string, 'agent' | 'ai'>();
+  private taskToOutboundResponse = new Map<string, OutboundResponse>();
   private channelDetails = new Map<string, ChannelMetadata>();
 
   constructor() {
@@ -43,10 +44,10 @@ export class BridgeService {
         // Cek apakah channel dan outbound_response sudah ada di cache sinkron
         const cachedChannel = this.taskToChannel.get(taskIdStr);
         const cachedDetails = cachedChannel ? this.channelDetails.get(cachedChannel) : undefined;
-        const cachedOutboundResponse = 
+        const cachedOutboundResponse: OutboundResponse = 
           this.taskToOutboundResponse.get(taskIdStr) || 
           cachedDetails?.outboundResponse || 
-          'agent';
+          OutboundResponseMode.AGENT;
 
         // 1. BUKA SESI & WEBSOCKET AI INSTAN (0 ms) TANPA AWAIT
         const call = new CallSession(
@@ -135,7 +136,7 @@ export class BridgeService {
         this.taskToOutboundResponse.set(taskIdStr, outboundResponse);
       }
     }
-    const finalOutboundResponse: 'agent' | 'ai' = outboundResponse || 'agent';
+    const finalOutboundResponse: OutboundResponse = outboundResponse || OutboundResponseMode.AGENT;
     call.setOutboundResponse(finalOutboundResponse);
 
     const callerId = details?.callerId || 'N/A';
