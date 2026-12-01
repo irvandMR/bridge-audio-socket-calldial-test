@@ -278,12 +278,14 @@ export class BridgeService {
     const direct = tryParse(rawValue);
     if (direct) return direct;
 
-    try {
-      const decoded = Buffer.from(rawValue, 'base64').toString('utf-8');
-      const fromBase64 = tryParse(decoded);
-      if (fromBase64) return fromBase64;
-    } catch {
-      // Ignore base64 decode failure
+    for (const encoding of ['base64', 'base64url'] as const) {
+      try {
+        const decoded = Buffer.from(rawValue, encoding).toString('utf-8');
+        const fromEncoded = tryParse(decoded);
+        if (fromEncoded) return fromEncoded;
+      } catch {
+        // Ignore decode failure
+      }
     }
 
     this.log.error(`⚠️ Gagal parse META_JSON (pastikan valid JSON atau Base64 JSON): ${rawValue}`);
