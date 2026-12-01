@@ -2,12 +2,10 @@
 
 export type LogLevel = 'INFO' | 'WARN' | 'ERROR' | 'DEBUG';
 
-// ANSI color codes untuk terminal & docker logs
 const COLORS = {
   reset: '\x1b[0m',
   dim: '\x1b[2m',
   bold: '\x1b[1m',
-  blue: '\x1b[34m',
   cyan: '\x1b[36m',
   green: '\x1b[32m',
   yellow: '\x1b[33m',
@@ -17,34 +15,16 @@ const COLORS = {
 
 function formatTimestamp(): string {
   const now = new Date();
-  const YYYY = now.getFullYear();
-  const MM = String(now.getMonth() + 1).padStart(2, '0');
-  const DD = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  const ms = String(now.getMilliseconds()).padStart(3, '0');
-
-  return `${YYYY}-${MM}-${DD} ${hh}:${mm}:${ss}.${ms}`;
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`;
 }
 
 export class Logger {
-  private tag: string;
-
-  constructor(tag: string = 'System') {
-    this.tag = tag;
-  }
+  constructor(private tag: string = 'System') {}
 
   private print(level: LogLevel, color: string, message: string, ...args: unknown[]): void {
-    const time = `${COLORS.dim}[${formatTimestamp()}]${COLORS.reset}`;
-    const levelStr = `${color}${COLORS.bold}[${level}]${COLORS.reset}`;
-    const tagStr = `${COLORS.cyan}[${this.tag}]${COLORS.reset}`;
-
-    if (args.length > 0) {
-      console.log(`${time} ${levelStr} ${tagStr} ${message}`, ...args);
-    } else {
-      console.log(`${time} ${levelStr} ${tagStr} ${message}`);
-    }
+    const prefix = `${COLORS.dim}[${formatTimestamp()}]${COLORS.reset} ${color}${COLORS.bold}[${level}]${COLORS.reset} ${COLORS.cyan}[${this.tag}]${COLORS.reset}`;
+    console.log(`${prefix} ${message}`, ...args);
   }
 
   public info(message: string, ...args: unknown[]): void {
@@ -62,14 +42,6 @@ export class Logger {
   public debug(message: string, ...args: unknown[]): void {
     this.print('DEBUG', COLORS.magenta, message, ...args);
   }
-
-  /**
-   * Membuat child logger dengan tag/modul spesifik (misal: Logger per Task ID atau per Modul)
-   */
-  public forModule(moduleName: string): Logger {
-    return new Logger(moduleName);
-  }
 }
 
-// Default export instance singleton
 export const logger = new Logger('System');

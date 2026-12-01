@@ -1,32 +1,31 @@
 // src/audiosocket/audiosocketServer.ts
 import net from 'node:net';
-import { 
-  AudioSocketConfig, 
-  AudioSocketCallbacks, 
-  AudioSocketSession, 
-  AudioSocketMessageType 
+import {
+  AudioSocketCallbacks,
+  AudioSocketConfig,
+  AudioSocketMessageType,
+  AudioSocketSession,
 } from './audiosocket.type';
+
+const FRAME_SIZE_8KHZ_20MS = 320;
 
 export class AudioSocketServer {
   private server: net.Server | null = null;
-  private config: AudioSocketConfig;
-  private callbacks: AudioSocketCallbacks;
-  private sessions: Map<string, AudioSocketSession> = new Map();
+  private sessions = new Map<string, AudioSocketSession>();
 
-  constructor(config: AudioSocketConfig, callbacks: AudioSocketCallbacks = {}) {
-    this.config = config;
-    this.callbacks = callbacks;
-  }
+  constructor(
+    private config: AudioSocketConfig,
+    private callbacks: AudioSocketCallbacks = {}
+  ) {}
 
   public start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.server = net.createServer((socket: net.Socket) => {
-        // TCP_NODELAY untuk pengiriman real-time tanpa buffer delay
+      this.server = net.createServer((socket) => {
         socket.setNoDelay(true);
-        this.handleNewConnection(socket);
+        this.handleConnection(socket);
       });
 
-      this.server.on('error', (err: Error) => {
+      this.server.on('error', (err) => {
         console.error('[AudioSocket] Server error:', err.message);
         reject(err);
       });
@@ -38,145 +37,28 @@ export class AudioSocketServer {
     });
   }
 
-  private handleNewConnection(socket: net.Socket): void {
-    let buffer = Buffer.alloc(0);
-    let session: AudioSocketSession = {
-      id: `pending-${Date.now()}`,
-      taskId: 0,
-      socket,
-      createdAt: new Date()
-    };
-
-    socket.on('data', (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
-
-      while (buffer.length >= 3) {
-        const type = buffer.readUInt8(0);
-        const payloadLength = buffer.readUInt16BE(1);
-
-        if (buffer.length < 3 + payloadLength) {
-          break;
-        }
-
-        const payload = buffer.subarray(3, 3 + payloadLength);
-        buffer = buffer.subarray(3 + payloadLength);
-
-        this.processMessage(session, type, payload);
-      }
-    });
-
-    socket.on('error', () => {
-      // Diamkan error saat soket diputus normal
-    });
-
-    socket.on('close', () => {
-      if (this.sessions.has(session.id)) {
-        this.sessions.delete(session.id);
-      }
-      if (this.callbacks.onSessionEnd) {
-        this.callbacks.onSessionEnd(session, 'Socket closed');
-      }
-    });
-  }
-
-  private processMessage(session: AudioSocketSession, type: number, payload: Buffer): void {
-    switch (type) {
-      case AudioSocketMessageType.UUID: {
-        session.id = this.formatUuid(payload);
-        
-        // Ekstrak Task ID dari 6 byte terakhir (sesuai int.from_bytes(call_uuid_bytes[10:], "big"))
-        if (payload.length >= 16) {
-          session.taskId = parseInt(payload.subarray(10).toString('hex'), 16);
-        }
-
-        this.sessions.set(session.id, session);
-
-        if (this.callbacks.onSessionStart) {
-          this.callbacks.onSessionStart(session);
-        }
-        break;
-      }
-
-      case AudioSocketMessageType.AUDIO: {
-        if (this.callbacks.onAudioData) {
-          this.callbacks.onAudioData(session, payload);
-        }
-        break;
-      }
-
-      case AudioSocketMessageType.HANGUP: {
-        if (this.callbacks.onSessionEnd) {
-          this.callbacks.onSessionEnd(session, 'Asterisk HANGUP');
-        }
-        this.closeSocket(session);
-        break;
-      }
-
-      case AudioSocketMessageType.ERROR: {
-        if (this.callbacks.onSessionEnd) {
-          this.callbacks.onSessionEnd(session, 'Asterisk ERROR');
-        }
-        this.closeSocket(session);
-        break;
-      }
-    }
-  }
-
-  private formatUuid(buf: Buffer): string {
-    if (buf.length !== 16) return buf.toString('hex');
-    const hex = buf.toString('hex');
-    return [
-      hex.substring(0, 8),
-      hex.substring(8, 12),
-      hex.substring(12, 16),
-      hex.substring(16, 20),
-      hex.substring(20, 32)
-    ].join('-');
-  }
-
-  /**
-   * Mengirim audio dari AI (outbound) ke Asterisk agar terdengar oleh nasabah.
-   * Format AudioSocket: Type 0x10 (1 byte) + Length (2 bytes Big-Endian) + PCM payload
-   */
   public sendAudio(session: AudioSocketSession, chunk: Buffer): void {
-    if (!session.socket || session.socket.destroyed || !session.socket.writable) return;
+    if (session.socket.destroyed || !session.socket.writable) return;
 
-    // Standar frame Asterisk: 320 bytes (20ms @ 8kHz 16-bit mono)
-    const MAX_CHUNK = 320;
-    let offset = 0;
-    while (offset < chunk.length) {
-      const sliceSize = Math.min(chunk.length - offset, MAX_CHUNK);
-      const subChunk = chunk.subarray(offset, offset + sliceSize);
-      offset += sliceSize;
-
-      const frame = Buffer.allocUnsafe(3 + subChunk.length);
-      frame.writeUInt8(AudioSocketMessageType.AUDIO, 0); // 0x10
-      frame.writeUInt16BE(subChunk.length, 1);
-      subChunk.copy(frame, 3);
-
+    for (let offset = 0; offset < chunk.length; offset += FRAME_SIZE_8KHZ_20MS) {
+      const sub = chunk.subarray(offset, offset + FRAME_SIZE_8KHZ_20MS);
+      const frame = Buffer.allocUnsafe(3 + sub.length);
+      frame.writeUInt8(AudioSocketMessageType.AUDIO, 0);
+      frame.writeUInt16BE(sub.length, 1);
+      sub.copy(frame, 3);
       session.socket.write(frame);
     }
   }
 
-  /**
-   * Menutup socket audio secara halus TANPA mengirim paket biner 0x00
-   * (agar Asterisk app_audiosocket tidak menganggapnya crash/error)
-   */
   public closeSocket(session: AudioSocketSession): void {
-    if (!session.socket || session.socket.destroyed) return;
-    try {
-      session.socket.end();
-      session.socket.destroy();
-    } catch {
-      // Ignore
-    }
+    if (session.socket.destroyed) return;
+    session.socket.end();
+    session.socket.destroy();
   }
 
   public stop(): Promise<void> {
     return new Promise((resolve) => {
-      for (const session of this.sessions.values()) {
-        this.closeSocket(session);
-      }
+      for (const session of this.sessions.values()) this.closeSocket(session);
       this.sessions.clear();
       if (this.server) {
         this.server.close(() => resolve());
@@ -184,5 +66,69 @@ export class AudioSocketServer {
         resolve();
       }
     });
+  }
+
+  private handleConnection(socket: net.Socket): void {
+    let buffer = Buffer.alloc(0);
+    const session: AudioSocketSession = {
+      id: `pending-${Date.now()}`,
+      taskId: 0,
+      socket,
+      createdAt: new Date(),
+    };
+
+    socket.on('data', (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+
+      while (buffer.length >= 3) {
+        const type = buffer.readUInt8(0);
+        const len = buffer.readUInt16BE(1);
+        if (buffer.length < 3 + len) break;
+
+        const payload = buffer.subarray(3, 3 + len);
+        buffer = buffer.subarray(3 + len);
+        this.processFrame(session, type, payload);
+      }
+    });
+
+    socket.on('error', () => { /* ignore socket reset */ });
+
+    socket.on('close', () => {
+      this.sessions.delete(session.id);
+      this.callbacks.onSessionEnd?.(session, 'Socket closed');
+    });
+  }
+
+  private processFrame(session: AudioSocketSession, type: number, payload: Buffer): void {
+    switch (type) {
+      case AudioSocketMessageType.UUID:
+        session.id = this.formatUuid(payload);
+        if (payload.length >= 16) {
+          session.taskId = parseInt(payload.subarray(10).toString('hex'), 16);
+        }
+        this.sessions.set(session.id, session);
+        this.callbacks.onSessionStart?.(session);
+        break;
+
+      case AudioSocketMessageType.AUDIO:
+        this.callbacks.onAudioData?.(session, payload);
+        break;
+
+      case AudioSocketMessageType.HANGUP:
+        this.callbacks.onSessionEnd?.(session, 'Asterisk HANGUP');
+        this.closeSocket(session);
+        break;
+
+      case AudioSocketMessageType.ERROR:
+        this.callbacks.onSessionEnd?.(session, 'Asterisk ERROR');
+        this.closeSocket(session);
+        break;
+    }
+  }
+
+  private formatUuid(buf: Buffer): string {
+    const hex = buf.toString('hex');
+    if (buf.length !== 16) return hex;
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
   }
 }
