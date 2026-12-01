@@ -21,6 +21,7 @@ export class CallSession {
   public channel?: string;
   public uniqueid?: string;
   public callerId?: string;
+  public robotCode?: string;
   public phone?: string;
   public metaData?: Record<string, any>;
   public isCustomerHangup: boolean = false;
@@ -52,7 +53,8 @@ export class CallSession {
     onEnd: (uuid: string) => void,
     callerId?: string,
     phone?: string,
-    metaData?: Record<string, any>
+    metaData?: Record<string, any>,
+    robotCode?: string
   ) {
     this.uuid = session.id.toLowerCase();
     this.taskId = session.taskId;
@@ -62,6 +64,7 @@ export class CallSession {
     this.callerId = callerId;
     this.phone = phone;
     this.metaData = metaData;
+    this.robotCode = robotCode;
     this.ami = ami;
     this.server = server;
     this.onEndCallback = onEnd;
@@ -176,6 +179,12 @@ export class CallSession {
   public setMetaData(metaData?: Record<string, any>): void {
     if (metaData) {
       this.metaData = metaData;
+    }
+  }
+
+  public setRobotCode(robotCode?: string): void {
+    if (robotCode && robotCode !== 'N/A') {
+      this.robotCode = robotCode;
     }
   }
 
@@ -307,6 +316,7 @@ export class CallSession {
       channel: this.channel || '',
       caller_id: this.callerId || '',
       phone: this.phone || '',
+      robot_code: this.robotCode || '',
       meta_data: this.metaData || {}
     };
 

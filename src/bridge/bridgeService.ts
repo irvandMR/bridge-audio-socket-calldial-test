@@ -11,6 +11,7 @@ interface ChannelMetadata {
   channel: string;
   callerId?: string;     // Nomor Trunk CallerID (misal: 6820112613461234)
   phoneNumber?: string;  // Nomor Tujuan / HP Nasabah (misal: 085771518294)
+  robotCode?: string;    // Kode Robot / Campaign dari dialer
   exten?: string;
   state?: string;
   uniqueid?: string;
@@ -26,6 +27,7 @@ export class BridgeService {
   // Mapping Task ID & Channel
   private taskToChannel = new Map<string, string>();
   private channelToTask = new Map<string, string>();
+  private taskToRobotCode = new Map<string, string>();
   private taskToMetaData = new Map<string, Record<string, any>>();
   private channelDetails = new Map<string, ChannelMetadata>();
 
@@ -40,9 +42,10 @@ export class BridgeService {
         const taskId = session.taskId;
         const taskIdStr = String(taskId);
 
-        // Cek apakah channel dan meta_data sudah ada di cache sinkron
+        // Cek apakah channel, robot_code, dan meta_data sudah ada di cache sinkron
         const cachedChannel = this.taskToChannel.get(taskIdStr);
         const cachedDetails = cachedChannel ? this.channelDetails.get(cachedChannel) : undefined;
+        const cachedRobotCode = this.taskToRobotCode.get(taskIdStr) || cachedDetails?.robotCode;
         const cachedMetaData = this.taskToMetaData.get(taskIdStr) || cachedDetails?.metaData;
 
         // 1. BUKA SESI & WEBSOCKET AI INSTAN (0 ms) TANPA AWAIT
@@ -56,7 +59,8 @@ export class BridgeService {
           (id: string) => this.sessions.delete(id),
           cachedDetails?.callerId,
           cachedDetails?.phoneNumber || cachedDetails?.exten,
-          cachedMetaData
+          cachedMetaData,
+          cachedRobotCode
         );
         this.sessions.set(session.id.toLowerCase(), call);
 
@@ -122,6 +126,19 @@ export class BridgeService {
       }
     }
 
+    // Ambil ROBOT_CODE dari dialplan jika belum ada di cache
+    let robotCode = this.taskToRobotCode.get(taskIdStr) || details?.robotCode;
+    if (!robotCode && channelName) {
+      robotCode = await this.ami.getVar('ROBOT_CODE', channelName);
+      if (robotCode) {
+        this.taskToRobotCode.set(taskIdStr, robotCode);
+        if (details) details.robotCode = robotCode;
+      }
+    }
+    if (robotCode) {
+      call.setRobotCode(robotCode);
+    }
+
     // Ambil META_JSON dari dialplan jika belum ada di cache
     let metaData = this.taskToMetaData.get(taskIdStr) || details?.metaData;
     if (!metaData && channelName) {
@@ -151,7 +168,7 @@ export class BridgeService {
     }
 
     this.log.info(
-      `📞 Call Connected -> Task #${taskId} | Channel: ${channelName || 'N/A'} | CallerID: ${callerId} | Phone: ${phoneCustomer}${metaData ? ` | Meta: ${JSON.stringify(metaData)}` : ''}`
+      `📞 Call Connected -> Task #${taskId} | Channel: ${channelName || 'N/A'} | CallerID: ${callerId} | Phone: ${phoneCustomer}${robotCode ? ` | RobotCode: ${robotCode}` : ''}${metaData ? ` | Meta: ${JSON.stringify(metaData)}` : ''}`
     );
   }
 
@@ -178,7 +195,7 @@ export class BridgeService {
       }
     }
 
-    // 2. Tangkap variabel TASK_ID, CHAN_<id>, CALLER_ID, PHONE_NUMBER, dan META_JSON dari Asterisk Dialplan
+    // 2. Tangkap variabel TASK_ID, CHAN_<id>, CALLER_ID, PHONE_NUMBER, ROBOT_CODE, dan META_JSON dari Asterisk Dialplan
     if (eventName === 'varset') {
       const varName = String(raw.variable || '').toUpperCase();
       const val = String(raw.value || '').trim();
@@ -189,9 +206,13 @@ export class BridgeService {
         if (varName === 'TASK_ID' || varName === 'TASKID') {
           this.taskToChannel.set(val, channel);
           this.channelToTask.set(channel, val);
+          const activeCall = this.getCallSessionByChannelOrTask(channel, val);
+          if (existing.robotCode) {
+            this.taskToRobotCode.set(val, existing.robotCode);
+            activeCall?.setRobotCode(existing.robotCode);
+          }
           if (existing.metaData) {
             this.taskToMetaData.set(val, existing.metaData);
-            const activeCall = this.getCallSessionByChannelOrTask(channel, val);
             activeCall?.setMetaData(existing.metaData);
           }
         } else if (varName.startsWith('CHAN_')) {
@@ -215,6 +236,18 @@ export class BridgeService {
           const activeCall = this.getCallSessionByChannelOrTask(channel, tid);
           if (activeCall) {
             activeCall.setCallerInfo(val, undefined);
+          }
+        } else if (varName === 'ROBOT_CODE' || varName === 'ROBOTCODE') {
+          existing.robotCode = val;
+          this.channelDetails.set(channel, existing);
+
+          const tid = this.channelToTask.get(channel);
+          if (tid) {
+            this.taskToRobotCode.set(tid, val);
+          }
+          const activeCall = this.getCallSessionByChannelOrTask(channel, tid);
+          if (activeCall) {
+            activeCall.setRobotCode(val);
           }
         } else if (varName === 'META_JSON' || varName === 'META_DATA') {
           const parsedMeta = this.parseMetaJson(val);
@@ -249,6 +282,7 @@ export class BridgeService {
       if (taskIdStr) {
         this.log.info(`📴 Customer Hangup -> Task #${taskIdStr} (${channel})`);
         this.taskToChannel.delete(taskIdStr);
+        this.taskToRobotCode.delete(taskIdStr);
         this.taskToMetaData.delete(taskIdStr);
       }
       this.channelDetails.delete(channel);
