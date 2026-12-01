@@ -4,7 +4,6 @@ import { AmiClient } from '../ami/amiClient';
 import { AmiEvent } from '../ami/ami.type';
 import { AudioSocketServer } from '../audiosocket/audiosocketServer';
 import { AudioSocketSession } from '../audiosocket/audiosocket.type';
-import { OutboundResponse, OutboundResponseMode } from '../ai/ai.type';
 import { CallSession } from './callSession';
 import { Logger } from '../logger/logger';
 
@@ -15,7 +14,7 @@ interface ChannelMetadata {
   exten?: string;
   state?: string;
   uniqueid?: string;
-  outboundResponse?: OutboundResponse;
+  metaData?: Record<string, any>;
 }
 
 export class BridgeService {
@@ -27,7 +26,7 @@ export class BridgeService {
   // Mapping Task ID & Channel
   private taskToChannel = new Map<string, string>();
   private channelToTask = new Map<string, string>();
-  private taskToOutboundResponse = new Map<string, OutboundResponse>();
+  private taskToMetaData = new Map<string, Record<string, any>>();
   private channelDetails = new Map<string, ChannelMetadata>();
 
   constructor() {
@@ -41,13 +40,10 @@ export class BridgeService {
         const taskId = session.taskId;
         const taskIdStr = String(taskId);
 
-        // Cek apakah channel dan outbound_response sudah ada di cache sinkron
+        // Cek apakah channel dan meta_data sudah ada di cache sinkron
         const cachedChannel = this.taskToChannel.get(taskIdStr);
         const cachedDetails = cachedChannel ? this.channelDetails.get(cachedChannel) : undefined;
-        const cachedOutboundResponse: OutboundResponse = 
-          this.taskToOutboundResponse.get(taskIdStr) || 
-          cachedDetails?.outboundResponse || 
-          OutboundResponseMode.AGENT;
+        const cachedMetaData = this.taskToMetaData.get(taskIdStr) || cachedDetails?.metaData;
 
         // 1. BUKA SESI & WEBSOCKET AI INSTAN (0 ms) TANPA AWAIT
         const call = new CallSession(
@@ -58,9 +54,9 @@ export class BridgeService {
           cachedChannel,
           cachedDetails?.uniqueid,
           (id: string) => this.sessions.delete(id),
-          cachedOutboundResponse,
           cachedDetails?.callerId,
-          cachedDetails?.phoneNumber || cachedDetails?.exten
+          cachedDetails?.phoneNumber || cachedDetails?.exten,
+          cachedMetaData
         );
         this.sessions.set(session.id.toLowerCase(), call);
 
@@ -99,6 +95,7 @@ export class BridgeService {
   ): Promise<void> {
     const taskIdStr = String(taskId);
     let channelName = cachedChannel;
+    let resolvedNewChannel = false;
 
     // Jika belum ada di cache, query via AMI Getvar CHAN_<task_id>
     if (!channelName && taskId > 0) {
@@ -107,7 +104,7 @@ export class BridgeService {
         this.taskToChannel.set(taskIdStr, channelName);
         this.channelToTask.set(channelName, taskIdStr);
         call.channel = channelName;
-        call.sendCallStatus('up');
+        resolvedNewChannel = true;
       }
     }
 
@@ -125,19 +122,21 @@ export class BridgeService {
       }
     }
 
-    // Ambil OUTBOUND_RESPONSE dari dialplan jika belum terisi
-    let outboundResponse = details?.outboundResponse || this.taskToOutboundResponse.get(taskIdStr);
-    if (!outboundResponse && channelName) {
-      const resp = await this.ami.getVar('OUTBOUND_RESPONSE', channelName);
-      if (resp) {
-        const normalized = resp.trim().toLowerCase();
-        outboundResponse = (normalized === 'ai' || normalized === 'agent') ? normalized : 'agent';
-        if (details) details.outboundResponse = outboundResponse;
-        this.taskToOutboundResponse.set(taskIdStr, outboundResponse);
+    // Ambil META_JSON dari dialplan jika belum ada di cache
+    let metaData = this.taskToMetaData.get(taskIdStr) || details?.metaData;
+    if (!metaData && channelName) {
+      const rawMeta = await this.ami.getVar('META_JSON', channelName);
+      if (rawMeta) {
+        metaData = this.parseMetaJson(rawMeta);
+        if (metaData) {
+          this.taskToMetaData.set(taskIdStr, metaData);
+          if (details) details.metaData = metaData;
+        }
       }
     }
-    const finalOutboundResponse: OutboundResponse = outboundResponse || OutboundResponseMode.AGENT;
-    call.setOutboundResponse(finalOutboundResponse);
+    if (metaData) {
+      call.setMetaData(metaData);
+    }
 
     const callerId = details?.callerId || 'N/A';
     const phoneCustomer = phone || details?.exten || 'N/A';
@@ -147,8 +146,12 @@ export class BridgeService {
       phoneCustomer !== 'N/A' ? phoneCustomer : undefined
     );
 
+    if (resolvedNewChannel) {
+      call.sendCallStatus('up');
+    }
+
     this.log.info(
-      `📞 Call Connected -> Task #${taskId} | Channel: ${channelName || 'N/A'} | CallerID: ${callerId} | Phone: ${phoneCustomer} | Mode: ${finalOutboundResponse.toUpperCase()}`
+      `📞 Call Connected -> Task #${taskId} | Channel: ${channelName || 'N/A'} | CallerID: ${callerId} | Phone: ${phoneCustomer}${metaData ? ` | Meta: ${JSON.stringify(metaData)}` : ''}`
     );
   }
 
@@ -175,7 +178,7 @@ export class BridgeService {
       }
     }
 
-    // 2. Tangkap variabel TASK_ID, CHAN_<id>, OUTBOUND_RESPONSE, dan PHONE_NUMBER dari Asterisk Dialplan
+    // 2. Tangkap variabel TASK_ID, CHAN_<id>, CALLER_ID, PHONE_NUMBER, dan META_JSON dari Asterisk Dialplan
     if (eventName === 'varset') {
       const varName = String(raw.variable || '').toUpperCase();
       const val = String(raw.value || '').trim();
@@ -186,10 +189,10 @@ export class BridgeService {
         if (varName === 'TASK_ID' || varName === 'TASKID') {
           this.taskToChannel.set(val, channel);
           this.channelToTask.set(channel, val);
-          if (existing.outboundResponse) {
-            this.taskToOutboundResponse.set(val, existing.outboundResponse);
+          if (existing.metaData) {
+            this.taskToMetaData.set(val, existing.metaData);
             const activeCall = this.getCallSessionByChannelOrTask(channel, val);
-            activeCall?.setOutboundResponse(existing.outboundResponse);
+            activeCall?.setMetaData(existing.metaData);
           }
         } else if (varName.startsWith('CHAN_')) {
           const tid = varName.split('_')[1];
@@ -213,19 +216,20 @@ export class BridgeService {
           if (activeCall) {
             activeCall.setCallerInfo(val, undefined);
           }
-        } else if (varName === 'OUTBOUND_RESPONSE' || varName === 'OUTBOUNDRESPONSE') {
-          const normalized = val.toLowerCase();
-          const mode: 'agent' | 'ai' = (normalized === 'ai' || normalized === 'agent') ? normalized : 'agent';
-          existing.outboundResponse = mode;
-          this.channelDetails.set(channel, existing);
+        } else if (varName === 'META_JSON' || varName === 'META_DATA') {
+          const parsedMeta = this.parseMetaJson(val);
+          if (parsedMeta) {
+            existing.metaData = parsedMeta;
+            this.channelDetails.set(channel, existing);
 
-          const tid = this.channelToTask.get(channel);
-          if (tid) {
-            this.taskToOutboundResponse.set(tid, mode);
-          }
-          const activeCall = this.getCallSessionByChannelOrTask(channel, tid);
-          if (activeCall) {
-            activeCall.setOutboundResponse(mode);
+            const tid = this.channelToTask.get(channel);
+            if (tid) {
+              this.taskToMetaData.set(tid, parsedMeta);
+            }
+            const activeCall = this.getCallSessionByChannelOrTask(channel, tid);
+            if (activeCall) {
+              activeCall.setMetaData(parsedMeta);
+            }
           }
         }
       }
@@ -245,10 +249,45 @@ export class BridgeService {
       if (taskIdStr) {
         this.log.info(`📴 Customer Hangup -> Task #${taskIdStr} (${channel})`);
         this.taskToChannel.delete(taskIdStr);
+        this.taskToMetaData.delete(taskIdStr);
       }
       this.channelDetails.delete(channel);
       this.channelToTask.delete(channel);
     }
+  }
+
+  /**
+   * Parse META_JSON dari Asterisk (mendukung raw JSON string maupun Base64-encoded JSON)
+   */
+  private parseMetaJson(rawValue: string): Record<string, any> | undefined {
+    const tryParse = (input: string): Record<string, any> | undefined => {
+      try {
+        let parsed = JSON.parse(input);
+        if (typeof parsed === 'string') {
+          parsed = JSON.parse(parsed);
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, any>;
+        }
+      } catch {
+        // Ignore parse failure
+      }
+      return undefined;
+    };
+
+    const direct = tryParse(rawValue);
+    if (direct) return direct;
+
+    try {
+      const decoded = Buffer.from(rawValue, 'base64').toString('utf-8');
+      const fromBase64 = tryParse(decoded);
+      if (fromBase64) return fromBase64;
+    } catch {
+      // Ignore base64 decode failure
+    }
+
+    this.log.error(`⚠️ Gagal parse META_JSON (pastikan valid JSON atau Base64 JSON): ${rawValue}`);
+    return undefined;
   }
 
   private getCallSessionByChannelOrTask(channel?: string, taskId?: string): CallSession | undefined {

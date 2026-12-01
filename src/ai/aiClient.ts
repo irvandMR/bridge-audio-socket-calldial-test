@@ -7,16 +7,13 @@ import {
   AmdDecision,
   AmdStatus,
   AmdLabel,
-  AiMessageType,
-  OutboundResponse,
-  OutboundResponseMode
+  AiMessageType
 } from './ai.type';
 
 export class AiClient {
   private ws: WebSocket | null = null;
   private baseUrl: string;
   private channelName?: string;
-  private outboundResponse: OutboundResponse;
   private callbacks: AiClientCallback;
   private isConnected: boolean = false;
   private earlyQueue: Buffer[] = []; // Buffer penampung chunk audio selama TLS handshake
@@ -25,11 +22,9 @@ export class AiClient {
   constructor(
     baseUrl: string, 
     channelOrCallbacks?: string | AiClientCallback, 
-    callbacks?: AiClientCallback,
-    outboundResponse: OutboundResponse = OutboundResponseMode.AGENT
+    callbacks?: AiClientCallback
   ) {
     this.baseUrl = baseUrl;
-    this.outboundResponse = outboundResponse;
     if (typeof channelOrCallbacks === 'string') {
       this.channelName = channelOrCallbacks;
       this.callbacks = callbacks || {};
@@ -40,10 +35,6 @@ export class AiClient {
       this.channelName = undefined;
       this.callbacks = callbacks || {};
     }
-  }
-
-  public setOutboundResponse(response: OutboundResponse): void {
-    this.outboundResponse = response;
   }
 
   public getWsUrl(): string {

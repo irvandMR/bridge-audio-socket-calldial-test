@@ -27,13 +27,6 @@ export enum AiMessageType {
   CALL_STATUS = 'call_status',
 }
 
-export enum OutboundResponseMode {
-  AGENT = 'agent',
-  AI = 'ai',
-}
-
-export type OutboundResponse = 'agent' | 'ai' | OutboundResponseMode;
-
 export enum CallStatusEvent {
   RINGING = 'ringing',
   UP = 'up',

@@ -4,12 +4,8 @@ import { AiClient } from '../ai/aiClient';
 import { AmiClient } from '../ami/amiClient';
 import { 
   AmdDecision, 
-  AmdStatus,
-  AmdLabel,
   AiMessageType,
   CallStatusEvent,
-  OutboundResponse,
-  OutboundResponseMode,
   RawVmMessage, 
   VmStartMessage 
 } from '../ai/ai.type';
@@ -26,8 +22,8 @@ export class CallSession {
   public uniqueid?: string;
   public callerId?: string;
   public phone?: string;
+  public metaData?: Record<string, any>;
   public isCustomerHangup: boolean = false;
-  public outboundResponse: OutboundResponse = OutboundResponseMode.AGENT;
 
   private session: AudioSocketSession;
   private aiClient: AiClient;
@@ -54,18 +50,18 @@ export class CallSession {
     channel: string | undefined,
     uniqueid: string | undefined,
     onEnd: (uuid: string) => void,
-    outboundResponse: OutboundResponse = OutboundResponseMode.AGENT,
     callerId?: string,
-    phone?: string
+    phone?: string,
+    metaData?: Record<string, any>
   ) {
     this.uuid = session.id.toLowerCase();
     this.taskId = session.taskId;
     this.session = session;
     this.channel = channel;
     this.uniqueid = uniqueid;
-    this.outboundResponse = outboundResponse;
     this.callerId = callerId;
     this.phone = phone;
+    this.metaData = metaData;
     this.ami = ami;
     this.server = server;
     this.onEndCallback = onEnd;
@@ -77,7 +73,7 @@ export class CallSession {
       channel, 
       {
         onOpen: (url: string, durationMs: number) => {
-          this.log.info(`⚡ Terhubung ke AI (${durationMs}ms) [Mode: ${this.outboundResponse.toUpperCase()}] -> ${url}`);
+          this.log.info(`⚡ Terhubung ke AI (${durationMs}ms) -> ${url}`);
           // Batalkan timer koneksi setelah WebSocket berhasil terhubung & siap
           this.clearFallbackTimer();
 
@@ -129,8 +125,7 @@ export class CallSession {
           this.log.info(`🔌 WebSocket AI closed (code: ${code}, reason: ${reason || 'normal'})`);
           this.destroy(`WebSocket AI closed (${code})`);
         }
-      },
-      this.outboundResponse
+      }
     );
 
     this.log.info(`🌐 Membuka WebSocket ke AI: ${this.aiClient.getWsUrl()}`);
@@ -169,20 +164,18 @@ export class CallSession {
     }
   }
 
-  public setOutboundResponse(response: OutboundResponse): void {
-    if (this.outboundResponse !== response) {
-      this.log.info(`🔄 Update OUTBOUND_RESPONSE: ${this.outboundResponse} -> ${response}`);
-      this.outboundResponse = response;
-      this.aiClient.setOutboundResponse(response);
-    }
-  }
-
   public setCallerInfo(callerId?: string, phone?: string): void {
     if (callerId && callerId !== 'N/A') {
       this.callerId = callerId;
     }
     if (phone && phone !== 'N/A') {
       this.phone = phone;
+    }
+  }
+
+  public setMetaData(metaData?: Record<string, any>): void {
+    if (metaData) {
+      this.metaData = metaData;
     }
   }
 
@@ -199,25 +192,11 @@ export class CallSession {
     if (decision === AmdDecision.HUMAN) {
       if (!this.hasSentHumanEvent) {
         this.hasSentHumanEvent = true;
-        this.log.info(`👤 [DETEKSI] = HUMAN${confStr}! Mode: ${this.outboundResponse.toUpperCase()}`);
-
-        if (this.outboundResponse === OutboundResponseMode.AGENT) {
-          // MODE AGENT: Transfer nasabah ke agen manusia melalui dialer Asterisk
-          this.log.info(`👥 [MODE AGENT] Menghubungkan nasabah ke Agen Manusia...`);
-          this.hasDecided = true;
-          this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`, this.channel);
-          this.server.closeSocket(this.session);
-          this.destroy('Transferred to Human Agent');
-          return;
-        } else {
-          // MODE AI: Pure AI Voicebot - nasabah mengobrol penuh dengan bot AI
-          this.log.info(`🤖 [MODE AI] Nasabah terhubung dengan Pure AI Bot. Melanjutkan percakapan dua arah...`);
-          // Format payload AMI tanpa Channel agar Asterisk tidak me-redirect / menutup channel audio
-          this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`);
-          // PENTING: Socket & channel Asterisk TIDAK ditutup agar bot AI terus berbicara dua arah
-          return;
-        }
+        this.log.info(`👤 [DETEKSI] = HUMAN${confStr}! Bot melanjutkan percakapan dua arah...`);
+        // Format payload AMI tanpa Channel agar Asterisk tidak me-redirect / menutup channel audio
+        this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`);
       }
+      // PENTING: Socket & channel Asterisk TIDAK ditutup agar bot AI terus berbicara dua arah
       return;
     } else if (decision === AmdDecision.NOTHING) {
       this.hasDecided = true;
@@ -267,25 +246,12 @@ export class CallSession {
         return;
       }
 
-      // 2. HUMAN DETECTED (Mulai ngobrol dengan bot - cek mode agent vs ai)
+      // 2. HUMAN DETECTED (Mulai ngobrol dengan bot - Bot melanjutkan percakapan)
       if (mType === 'raw_vm' && (label === 'human' || label === 'live_human' || status === 'human')) {
         if (!this.hasSentHumanEvent) {
           this.hasSentHumanEvent = true;
-          this.log.info(`👤 [DETEKSI] = HUMAN! Mode: ${this.outboundResponse.toUpperCase()}`);
-
-          if (this.outboundResponse === 'agent') {
-            this.log.info(`👥 [MODE AGENT] Menghubungkan nasabah ke Agen Manusia...`);
-            this.hasDecided = true;
-            this.clearFallbackTimer();
-            this.ami.sendUserEvent(this.taskId, 'HUMAN', 'HUMAN_DETECTED', this.channel);
-            this.server.closeSocket(this.session);
-            this.destroy('Transferred to Human Agent');
-            return;
-          } else {
-            this.log.info(`🤖 [MODE AI] Nasabah terhubung dengan Pure AI Bot. Melanjutkan percakapan dua arah...`);
-            this.ami.sendUserEvent(this.taskId, 'HUMAN', 'HUMAN_DETECTED');
-            return;
-          }
+          this.log.info(`👤 [DETEKSI] = HUMAN! Bot melanjutkan percakapan dua arah...`);
+          this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, 'HUMAN_DETECTED');
         }
         // Socket TIDAK ditutup agar percakapan dua arah terus berlanjut
         return;
@@ -329,7 +295,7 @@ export class CallSession {
    * Mengirim event status panggilan (ringing, up, hangup) ke server AI
    */
   public sendCallStatus(status: CallStatusEvent | 'ringing' | 'up' | 'hangup', cause?: string, reason?: string): void {
-    if (status === CallStatusEvent.HANGUP || status === 'hangup') {
+    if (status === CallStatusEvent.HANGUP) {
       if (this.hasSentHangupStatus) return;
       this.hasSentHangupStatus = true;
     }
@@ -341,10 +307,10 @@ export class CallSession {
       channel: this.channel || '',
       caller_id: this.callerId || '',
       phone: this.phone || '',
-      outbound_response: this.outboundResponse
+      meta_data: this.metaData || {}
     };
 
-    if (status === CallStatusEvent.HANGUP || status === 'hangup') {
+    if (status === CallStatusEvent.HANGUP) {
       payload.cause = cause || '16';
       payload.reason = reason || 'Normal Clearing';
     }

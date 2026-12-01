@@ -85,8 +85,8 @@ export class AmiClient {
 
   /**
    * Mengirim UserEvent AMDResult ke Asterisk AMI agar ditangkap oleh Node.js userevent.js
-   * - Mode 'ai': kirim tanpa Channel agar Asterisk tidak me-redirect channel nasabah.
-   * - Mode 'agent': sertakan Channel agar dialer memindahkan channel ke agen manusia.
+   * - Tanpa Channel: Asterisk tidak me-redirect channel nasabah (percakapan AI berlanjut).
+   * - Dengan Channel: dialer memindahkan channel ke agen manusia (misal saat fallback/transfer).
    */
   public sendUserEvent(taskId: number, result: string, cause: string = '', channel?: string): void {
     const params: AmiActionParams = {
