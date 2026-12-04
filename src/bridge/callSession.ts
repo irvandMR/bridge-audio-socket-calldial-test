@@ -1,323 +1,122 @@
 // src/bridge/callSession.ts
 import { AudioSocketSession } from '../audiosocket/audiosocket.type';
+import { AudioSocketServer } from '../audiosocket/audiosocketServer';
 import { AiClient } from '../ai/aiClient';
 import { AmiClient } from '../ami/amiClient';
-import { AmdDecision, RawVmMessage, VmStartMessage } from '../ai/ai.type';
-import { AudioSocketServer } from '../audiosocket/audiosocketServer';
+import {
+  AiMessageType,
+  AmdDecision,
+  CallMetadata,
+  CallStatusEvent,
+  RawVmMessage,
+  VmStartMessage,
+} from '../ai/ai.type';
 import { AudioResampler } from '../utils/audioResampler';
 import { Logger } from '../logger/logger';
 
-const AI_TIMEOUT_FALLBACK_MS = 10000; // 10 detik batas waktu respon AI sebelum fallback ke agen
+const AI_CONNECT_TIMEOUT_MS = 10000;
 
 export class CallSession {
   public readonly uuid: string;
   public readonly taskId: number;
-  public channel?: string;
-  public uniqueid?: string;
-  public isCustomerHangup: boolean = false;
-  public outboundResponse: 'agent' | 'ai' = 'agent';
+  public meta: CallMetadata;
 
-  private session: AudioSocketSession;
   private aiClient: AiClient;
-  private ami: AmiClient;
-  private server: AudioSocketServer;
-  private onEndCallback: (uuid: string) => void;
-  private isDestroyed: boolean = false;
-  private hasDecided: boolean = false;
-  private hasSpoken: boolean = false;
-  private totalInboundBytes: number = 0;
-  private totalOutboundBytes: number = 0;
-  private outboundRemainder: Buffer = Buffer.alloc(0);
-  private lastStreamLogTime: number = 0;
-  private hasSentHangupStatus: boolean = false;
-  private hasSentHumanEvent: boolean = false;
-  private fallbackTimer: NodeJS.Timeout | null = null;
+  private isDestroyed = false;
+  private hasSpoken = false;
+  private hasSentHuman = false;
+  private totalInboundBytes = 0;
+  private totalOutboundBytes = 0;
+  private outboundRemainder = Buffer.alloc(0);
+  private lastStreamLogTime = 0;
+  private connectTimer: NodeJS.Timeout | null = null;
   private log: Logger;
 
   constructor(
-    session: AudioSocketSession,
+    private session: AudioSocketSession,
     aiWsUrl: string,
-    ami: AmiClient,
-    server: AudioSocketServer,
-    channel: string | undefined,
-    uniqueid: string | undefined,
-    onEnd: (uuid: string) => void,
-    outboundResponse: 'agent' | 'ai' = 'agent'
+    private ami: AmiClient,
+    private server: AudioSocketServer,
+    meta: CallMetadata,
+    private onEnd: (uuid: string) => void
   ) {
     this.uuid = session.id.toLowerCase();
     this.taskId = session.taskId;
-    this.session = session;
-    this.channel = channel;
-    this.uniqueid = uniqueid;
-    this.outboundResponse = outboundResponse;
-    this.ami = ami;
-    this.server = server;
-    this.onEndCallback = onEnd;
+    this.meta = { ...meta };
     this.log = new Logger(`Call #${this.taskId}`);
 
-    // Buka sesi WebSocket AI INSTAN (0 ms)
-    this.aiClient = new AiClient(
-      aiWsUrl, 
-      channel, 
-      {
-        onOpen: (url: string, durationMs: number) => {
-          this.log.info(`⚡ Terhubung ke AI (${durationMs}ms) [Mode: ${this.outboundResponse.toUpperCase()}] -> ${url}`);
-          // Batalkan timer koneksi setelah WebSocket berhasil terhubung & siap
-          this.clearFallbackTimer();
-
-          // 📢 Kirim status panggilan "up" agar server AI tahu panggilan sudah diangkat & langsung memutar greeting!
-          this.sendCallStatus('up');
-        },
-        onStart: (data: VmStartMessage) => {
-          this.log.info(`🤖 AI Ready (sr=${data.sr || 8000}Hz)`);
-        },
-        // 🔊 BIDIRECTIONAL: Alirkan suara dari bot AI (24kHz) -> di-convert ke 8kHz untuk Asterisk
-        onAudio: (audioChunk: Buffer) => {
-          if (this.isDestroyed) return;
-          this.totalOutboundBytes += audioChunk.length;
-
-          // Decimate 24000 Hz ke 8000 Hz (3 input samples = 6 bytes -> 1 output sample = 2 bytes)
-          const full = Buffer.concat([this.outboundRemainder, audioChunk]);
-          const remainderBytes = full.length % 6;
-          const usableBytes = full.length - remainderBytes;
-
-          if (usableBytes > 0) {
-            const chunk24k = full.subarray(0, usableBytes);
-            this.outboundRemainder = full.subarray(usableBytes);
-            const chunk8k = AudioResampler.resample24kTo8k(chunk24k);
-
-            if (!this.hasSpoken) {
-              this.hasSpoken = true;
-              this.log.info(`🔊 Suara AI diterima (${audioChunk.length} bytes @ 24kHz -> di-convert ke ${chunk8k.length} bytes @ 8kHz) -> Mengalirkan ke nasabah...`);
-            }
-
-            this.server.sendAudio(this.session, chunk8k);
-          } else {
-            this.outboundRemainder = full;
-          }
-        },
-        onMessage: (rawText: string) => {
-          this.log.info(`📩 Respon AI: ${rawText}`);
-          this.handleCustomAiCommand(rawText);
-        },
-        onDecision: (decision: AmdDecision, raw: RawVmMessage) => {
-          this.handleAmdDecision(decision, raw);
-        },
-        // 🛡️ LOG ERROR & AUTO-FALLBACK: HANYA saat terjadi error teknis/koneksi pada socket AI
-        onError: (err: Error) => {
-          if (!this.isCustomerHangup) {
-            this.fallbackToAgent(`Socket AI error/unreachable: ${err.message}`);
-          }
-        },
-        onClose: (code: number, reason: string) => {
-          this.log.info(`🔌 WebSocket AI closed (code: ${code}, reason: ${reason || 'normal'})`);
-          this.destroy(`WebSocket AI closed (${code})`);
-        }
+    const wsUrl = this.buildAiWsUrl(aiWsUrl, this.meta.channel);
+    this.aiClient = new AiClient(wsUrl, {
+      onOpen: (url, ms) => {
+        this.log.info(`⚡ Terhubung ke AI (${ms}ms) -> ${url}`);
+        this.clearConnectTimer();
+        this.sendCallStatus(CallStatusEvent.UP);
       },
-      this.outboundResponse
-    );
+      onStart: (data: VmStartMessage) => {
+        this.log.info(`🤖 AI Ready (sr=${data.sr || 8000}Hz)`);
+      },
+      onAudio: (chunk) => this.handleAiAudio(chunk),
+      onMessage: (msg, rawText) => {
+        this.log.info(`📩 Respon AI: ${rawText}`);
+        this.handleBotCommand(msg);
+      },
+      onDecision: (decision, raw) => this.handleAmdDecision(decision, raw),
+      onError: (err) => this.fallbackToAgent(`Socket AI error: ${err.message}`),
+      onClose: (code, reason) => {
+        this.log.info(`🔌 WebSocket AI closed (code: ${code}, reason: ${reason || 'normal'})`);
+        this.destroy(`WebSocket AI closed (${code})`);
+      },
+    });
 
-    this.log.info(`🌐 Membuka WebSocket ke AI: ${this.aiClient.getWsUrl()}`);
+    this.log.info(`🌐 Membuka WebSocket ke AI: ${wsUrl}`);
     this.aiClient.connect();
 
-    // 🛡️ SAFETY TIMER: Hanya aktif untuk timeout koneksi awal (misal server AI mati/unresponsive)
-    this.fallbackTimer = setTimeout(() => {
-      if (!this.hasDecided && !this.isDestroyed && !this.hasSpoken) {
-        this.fallbackToAgent(`Timeout ${AI_TIMEOUT_FALLBACK_MS / 1000}s koneksi ke AI`);
+    this.connectTimer = setTimeout(() => {
+      if (!this.hasSpoken) {
+        this.fallbackToAgent(`Timeout ${AI_CONNECT_TIMEOUT_MS / 1000}s koneksi ke AI`);
       }
-    }, AI_TIMEOUT_FALLBACK_MS);
+    }, AI_CONNECT_TIMEOUT_MS);
+  }
+
+  public updateMeta(partial: Partial<CallMetadata>): void {
+    Object.assign(this.meta, partial);
   }
 
   /**
-   * Menerima audio 8000 Hz dari Asterisk -> di-convert ke 16000 Hz untuk server AI
+   * Audio 8kHz dari Asterisk -> resample ke 16kHz untuk AI
    */
   public pushAudio(chunk: Buffer): void {
     if (this.isDestroyed) return;
 
     if (this.totalInboundBytes === 0) {
-      this.log.info(`🎙️ Audio pertama dari Asterisk diterima (${chunk.length} bytes @ 8kHz -> di-convert ke 16kHz) -> Mengalirkan ke AI`);
+      this.log.info(`🎙️ Audio pertama dari Asterisk (${chunk.length} bytes @ 8kHz -> 16kHz)`);
     }
 
     this.totalInboundBytes += chunk.length;
-
-    // Resample 8000 Hz ke 16000 Hz (1 sample = 2 bytes -> 2 samples = 4 bytes)
-    const chunk16k = AudioResampler.resample8kTo16k(chunk);
-    this.aiClient.sendAudio(chunk16k);
+    this.aiClient.sendAudio(AudioResampler.resample8kTo16k(chunk));
 
     const now = Date.now();
     if (now - this.lastStreamLogTime >= 3000) {
       this.lastStreamLogTime = now;
       const inSec = (this.totalInboundBytes / 16000).toFixed(1);
-      const outSec = (this.totalOutboundBytes / 48000).toFixed(1); // 48000 bytes/detik @ 24kHz 16-bit
-      this.log.info(`📊 Audio Stream -> Nasabah ke AI: ${this.totalInboundBytes} bytes (~${inSec}s) | AI ke Nasabah: ${this.totalOutboundBytes} bytes (~${outSec}s)`);
+      const outSec = (this.totalOutboundBytes / 48000).toFixed(1);
+      this.log.info(`📊 Audio Stream -> Nasabah ke AI: ${this.totalInboundBytes}B (~${inSec}s) | AI ke Nasabah: ${this.totalOutboundBytes}B (~${outSec}s)`);
     }
   }
 
-  public setOutboundResponse(response: 'agent' | 'ai'): void {
-    if (this.outboundResponse !== response) {
-      this.log.info(`🔄 Update OUTBOUND_RESPONSE: ${this.outboundResponse} -> ${response}`);
-      this.outboundResponse = response;
-      this.aiClient.setOutboundResponse(response);
-    }
-  }
-
-  /**
-   * Eksekusi keputusan resmi dari AI
-   */
-  private handleAmdDecision(decision: AmdDecision, raw: RawVmMessage): void {
-    if (this.isDestroyed || this.hasDecided) return;
-    this.clearFallbackTimer();
-
-    const conf = raw.confidence || raw.p_live_human || raw.p_voicemail || '';
-    const confStr = conf ? ` (conf: ${conf})` : '';
-
-    if (decision === 'HUMAN') {
-      if (!this.hasSentHumanEvent) {
-        this.hasSentHumanEvent = true;
-        this.log.info(`👤 [DETEKSI] = HUMAN${confStr}! Mode: ${this.outboundResponse.toUpperCase()}`);
-
-        if (this.outboundResponse === 'agent') {
-          // MODE AGENT: Transfer nasabah ke agen manusia melalui dialer Asterisk
-          this.log.info(`👥 [MODE AGENT] Menghubungkan nasabah ke Agen Manusia...`);
-          this.hasDecided = true;
-          this.ami.sendUserEvent(this.taskId, 'HUMAN', `HUMAN_DETECTED${confStr}`, this.channel);
-          this.server.closeSocket(this.session);
-          this.destroy('Transferred to Human Agent');
-          return;
-        } else {
-          // MODE AI: Pure AI Voicebot - nasabah mengobrol penuh dengan bot AI
-          this.log.info(`🤖 [MODE AI] Nasabah terhubung dengan Pure AI Bot. Melanjutkan percakapan dua arah...`);
-          // Format payload AMI tanpa Channel agar Asterisk tidak me-redirect / menutup channel audio
-          this.ami.sendUserEvent(this.taskId, 'HUMAN', `HUMAN_DETECTED${confStr}`);
-          // PENTING: Socket & channel Asterisk TIDAK ditutup agar bot AI terus berbicara dua arah
-          return;
-        }
-      }
-      return;
-    } else if (decision === 'NOTHING') {
-      this.hasDecided = true;
-      this.log.info(`🔇 Result: NOTHING (Silence) -> Terminating call.`);
-      this.ami.sendUserEvent(this.taskId, 'NOTHING', 'NO_AUDIO_DETECTED');
-      this.server.closeSocket(this.session);
-      if (this.channel) {
-        this.ami.hangup(this.channel, 16);
-      }
-    } else if (decision === 'MACHINE') {
-      this.hasDecided = true;
-      this.log.info(`📼 Result: MACHINE / VOICEMAIL${confStr} -> Terminating call.`);
-      this.ami.sendUserEvent(this.taskId, 'MACHINE', `VOICEMAIL_DETECTED${confStr}`);
-      this.server.closeSocket(this.session);
-      if (this.channel) {
-        this.ami.hangup(this.channel, 16);
-      }
-    }
-
-    this.destroy('AMD Decision');
-  }
-
-  /**
-   * Menangani event JSON resmi dari AI sesuai spesifikasi Bot
-   */
-  private handleCustomAiCommand(rawText: string): void {
-    try {
-      const msg = JSON.parse(rawText);
-      const mType = String(msg.type || '').toLowerCase();
-      const action = String(msg.action || msg.Action || '').toLowerCase();
-      const decision = String(msg.decision || '').toLowerCase();
-      const status = String(msg.status || '').toLowerCase();
-      const botStatus = String(msg.bot_status || '').toLowerCase();
-      const label = String(msg.label || '').toLowerCase();
-
-      // 1. VOICEMAIL / MESIN OPERATOR DETECTED
-      if (mType === 'raw_vm' && (label === 'voicemail' || status === 'machine')) {
-        this.log.info(`📼 [DETEKSI] = VOICEMAIL! Mengakhiri panggilan...`);
-        this.hasDecided = true;
-        this.clearFallbackTimer();
-        this.ami.sendUserEvent(this.taskId, 'MACHINE', 'VOICEMAIL_DETECTED');
-        this.server.closeSocket(this.session);
-        if (this.channel) {
-          this.ami.hangup(this.channel, 16);
-        }
-        this.destroy('Voicemail Detected');
-        return;
-      }
-
-      // 2. HUMAN DETECTED (Mulai ngobrol dengan bot - cek mode agent vs ai)
-      if (mType === 'raw_vm' && (label === 'human' || label === 'live_human' || status === 'human')) {
-        if (!this.hasSentHumanEvent) {
-          this.hasSentHumanEvent = true;
-          this.log.info(`👤 [DETEKSI] = HUMAN! Mode: ${this.outboundResponse.toUpperCase()}`);
-
-          if (this.outboundResponse === 'agent') {
-            this.log.info(`👥 [MODE AGENT] Menghubungkan nasabah ke Agen Manusia...`);
-            this.hasDecided = true;
-            this.clearFallbackTimer();
-            this.ami.sendUserEvent(this.taskId, 'HUMAN', 'HUMAN_DETECTED', this.channel);
-            this.server.closeSocket(this.session);
-            this.destroy('Transferred to Human Agent');
-            return;
-          } else {
-            this.log.info(`🤖 [MODE AI] Nasabah terhubung dengan Pure AI Bot. Melanjutkan percakapan dua arah...`);
-            this.ami.sendUserEvent(this.taskId, 'HUMAN', 'HUMAN_DETECTED');
-            return;
-          }
-        }
-        // Socket TIDAK ditutup agar percakapan dua arah terus berlanjut
-        return;
-      }
-
-      // 3. ESKALASI KE AGEN MANUSIA
-      if (action === 'transfer_agent' || decision === 'agent') {
-        this.log.info(`👥 [DETEKSI] = TRANSFER AGENT! Mengalihkan ke Agen Manusia...`);
-        this.hasDecided = true;
-        this.clearFallbackTimer();
-        this.ami.sendUserEvent(this.taskId, 'AGENT', 'TRANSFER_REQUESTED');
-        this.server.closeSocket(this.session);
-        this.destroy('Transfer Agent Requested');
-        return;
-      }
-
-      // 4. PERCAKAPAN DENGAN BOT SELESAI (hangup, terminate, task_completed, bot_done)
-      const isHangupAction = action === 'hangup' || action === 'terminate';
-      const isCompletedStatus = status === 'completed' || botStatus === 'task_completed';
-      const isBotDoneType = mType === 'bot_done';
-
-      if (isHangupAction || isCompletedStatus || isBotDoneType) {
-        const trigger = action || botStatus || mType;
-        this.log.info(`🏁 [DETEKSI] = PERCAKAPAN BOT TUNTAS (${trigger})! Menutup panggilan nasabah...`);
-        this.hasDecided = true;
-        this.clearFallbackTimer();
-        this.ami.sendUserEvent(this.taskId, 'BOT_DONE', 'CONVERSATION_FINISHED');
-        this.server.closeSocket(this.session);
-        if (this.channel) {
-          this.ami.hangup(this.channel, 16);
-        }
-        this.destroy(`Bot Finished (${trigger})`);
-        return;
-      }
-    } catch {
-      // Abaikan jika bukan format JSON
-    }
-  }
-
-  /**
-   * Mengirim event status panggilan (ringing, up, hangup) ke server AI
-   */
-  public sendCallStatus(status: 'ringing' | 'up' | 'hangup', cause?: string, reason?: string): void {
-    if (status === 'hangup') {
-      if (this.hasSentHangupStatus) return;
-      this.hasSentHangupStatus = true;
-    }
-
+  public sendCallStatus(status: CallStatusEvent, cause?: string, reason?: string): void {
     const payload: Record<string, any> = {
-      event: 'call_status',
+      event: AiMessageType.CALL_STATUS,
       status,
       task_id: String(this.taskId),
-      channel: this.channel || '',
-      outbound_response: this.outboundResponse
+      channel: this.meta.channel || '',
+      caller_id: this.meta.callerId || '',
+      phone: this.meta.phone || '',
+      robot_code: this.meta.robotCode || '',
+      meta_data: this.meta.metaData || {},
     };
 
-    if (status === 'hangup') {
+    if (status === CallStatusEvent.HANGUP) {
       payload.cause = cause || '16';
       payload.reason = reason || 'Normal Clearing';
     }
@@ -326,71 +125,124 @@ export class CallSession {
     this.aiClient.sendJson(payload);
   }
 
-  /**
-   * Dipanggil saat nasabah menutup telepon di HP (Asterisk HANGUP)
-   */
   public handleCustomerHangup(): void {
-    if (this.isDestroyed || this.isCustomerHangup) return;
-    this.isCustomerHangup = true;
-    this.hasDecided = true;
-    this.clearFallbackTimer();
-    this.log.info(`📴 Nasabah menutup telepon (Asterisk HANGUP).`);
-    this.destroy('Customer Hangup');
+    if (this.isDestroyed) return;
+    this.log.info(`📴 Nasabah menutup telepon.`);
+    this.destroy('Customer Hangup', false);
   }
 
-  /**
-   * 🛡️ MEKANISME FAIL-SAFE / GRACEFUL FALLBACK:
-   * HANYA jika server AI mati, socket error teknis, atau timeout koneksi awal.
-   * Jika nasabah yang menutup telepon, fungsi ini TIDAK AKAN berjalan.
-   */
-  private fallbackToAgent(reason: string): void {
-    if (this.isDestroyed || this.hasDecided || this.isCustomerHangup) return;
-    this.hasDecided = true;
-    this.clearFallbackTimer();
-
-    this.log.error(`❌ [AI FAILURE] ${reason}`);
-    this.log.info(`👤 [AUTO-FALLBACK] Mengalihkan nasabah Task #${this.taskId} LANGSUNG ke Agen Manusia...`);
-
-    // Kirim UserEvent AGENT DENGAN Channel agar calldial-server langsung memindahkan channel ke agen
-    this.ami.sendUserEvent(
-      this.taskId,
-      'AGENT',
-      `AI_DISCONNECTED_FALLBACK: ${reason}`,
-      this.channel
-    );
-
-    // Tutup socket audio agar Asterisk melepaskan channel untuk di-redirect ke agen
-    this.server.closeSocket(this.session);
-    this.destroy('Fallback to Agent');
-  }
-
-  private clearFallbackTimer(): void {
-    if (this.fallbackTimer) {
-      clearTimeout(this.fallbackTimer);
-      this.fallbackTimer = null;
-    }
-  }
-
-  public destroy(source: string = 'internal'): void {
+  public destroy(reason: string = 'internal', hangupChannel: boolean = true): void {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
-    this.clearFallbackTimer();
+    this.clearConnectTimer();
 
-    this.log.info(`🛑 Sesi dihentikan [Penyebab: ${source}]`);
-    this.sendCallStatus('hangup', '16', source);
+    this.log.info(`🛑 Sesi dihentikan [Penyebab: ${reason}]`);
+    this.sendCallStatus(CallStatusEvent.HANGUP, '16', reason);
 
-    // 1. Tutup koneksi audio TCP AudioSocket ke Asterisk
     this.server.closeSocket(this.session);
-
-    // 2. Kirim perintah Hangup ke Asterisk AMI HANYA jika panggilan memang selesai / hangup
-    // JANGAN hangup channel jika sesi berakhir karena transfer ke agen manusia!
-    const isTransferToAgent = source.toLowerCase().includes('agent');
-    if (this.channel && !this.isCustomerHangup && !isTransferToAgent) {
-      this.ami.hangup(this.channel, 16);
+    if (hangupChannel && this.meta.channel) {
+      this.ami.hangup(this.meta.channel, 16);
     }
 
-    // 3. Tutup WebSocket AI
     this.aiClient.close();
-    this.onEndCallback(this.uuid);
+    this.onEnd(this.uuid);
+  }
+
+  private handleAiAudio(audioChunk: Buffer): void {
+    if (this.isDestroyed) return;
+    this.totalOutboundBytes += audioChunk.length;
+
+    // Decimate 24kHz -> 8kHz (butuh kelipatan 6 bytes = 3 samples @ 16-bit)
+    const full = Buffer.concat([this.outboundRemainder, audioChunk]);
+    const usableBytes = full.length - (full.length % 6);
+
+    if (usableBytes === 0) {
+      this.outboundRemainder = full;
+      return;
+    }
+
+    this.outboundRemainder = full.subarray(usableBytes);
+    const chunk8k = AudioResampler.resample24kTo8k(full.subarray(0, usableBytes));
+
+    if (!this.hasSpoken) {
+      this.hasSpoken = true;
+      this.log.info(`🔊 Suara AI pertama diterima (${audioChunk.length}B @ 24kHz -> ${chunk8k.length}B @ 8kHz)`);
+    }
+
+    this.server.sendAudio(this.session, chunk8k);
+  }
+
+  private handleAmdDecision(decision: AmdDecision, raw: RawVmMessage): void {
+    if (this.isDestroyed) return;
+    this.clearConnectTimer();
+
+    const conf = raw.confidence || raw.p_live_human || raw.p_voicemail || '';
+    const confStr = conf ? ` (conf: ${conf})` : '';
+
+    if (decision === AmdDecision.HUMAN) {
+      if (!this.hasSentHuman) {
+        this.hasSentHuman = true;
+        this.log.info(`👤 [DETEKSI] = HUMAN${confStr}! Melanjutkan percakapan AI...`);
+        // Tanpa Channel agar Asterisk tidak me-redirect channel audio
+        this.ami.sendUserEvent(this.taskId, AmdDecision.HUMAN, `HUMAN_DETECTED${confStr}`);
+      }
+      return;
+    }
+
+    const cause = decision === AmdDecision.NOTHING ? 'NO_AUDIO_DETECTED' : `VOICEMAIL_DETECTED${confStr}`;
+    this.log.info(`📼 [DETEKSI] = ${decision}${confStr} -> Menutup panggilan.`);
+    this.ami.sendUserEvent(this.taskId, decision, cause);
+    this.destroy(`AMD ${decision}`);
+  }
+
+  private handleBotCommand(msg: RawVmMessage): void {
+    if (this.isDestroyed) return;
+
+    const type = String(msg.type || '').toLowerCase();
+    const action = String(msg.action || msg.Action || '').toLowerCase();
+    const decision = String(msg.decision || '').toLowerCase();
+    const status = String(msg.status || '').toLowerCase();
+    const botStatus = String(msg.bot_status || '').toLowerCase();
+
+    if (action === 'transfer_agent' || decision === 'agent') {
+      this.log.info(`👥 [TRANSFER AGENT] Mengalihkan ke Agen Manusia...`);
+      this.ami.sendUserEvent(this.taskId, 'AGENT', 'TRANSFER_REQUESTED', this.meta.channel);
+      this.destroy('Transfer Agent Requested', false);
+      return;
+    }
+
+    const isDone =
+      action === 'hangup' ||
+      action === 'terminate' ||
+      status === 'completed' ||
+      botStatus === 'task_completed' ||
+      type === AiMessageType.BOT_DONE;
+
+    if (isDone) {
+      const trigger = action || botStatus || type;
+      this.log.info(`🏁 [BOT DONE] Percakapan selesai (${trigger}) -> Menutup panggilan.`);
+      this.ami.sendUserEvent(this.taskId, 'BOT_DONE', 'CONVERSATION_FINISHED');
+      this.destroy(`Bot Finished (${trigger})`);
+    }
+  }
+
+  private fallbackToAgent(reason: string): void {
+    if (this.isDestroyed) return;
+    this.log.error(`❌ [AI FAILURE] ${reason} -> Fallback ke Agen Manusia`);
+    this.ami.sendUserEvent(this.taskId, 'AGENT', `AI_DISCONNECTED_FALLBACK: ${reason}`, this.meta.channel);
+    this.destroy('Fallback to Agent', false);
+  }
+
+  private buildAiWsUrl(baseUrl: string, channel?: string): string {
+    if (!channel || baseUrl.includes('channel=')) return baseUrl;
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    return `${baseUrl}${sep}channel=${encodeURIComponent(channel)}`;
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 }

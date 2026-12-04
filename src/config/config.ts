@@ -10,13 +10,6 @@ function getEnv(key: string): string {
 }
 
 export const CONFIG = {
-  // Protocol Constants
-  AUDIOSOCKET_TYPE_HANGUP: 0x00,
-  AUDIOSOCKET_TYPE_UUID: 0x01,
-  AUDIOSOCKET_TYPE_AUDIO: 0x10,
-  CHUNK_SIZE_INBOUND: 800,
-
-  // Server & Client Configurations (Strict Type-Safe, No Hardcoded Fallback)
   audioSocket: {
     host: getEnv('AUDIOSOCKET_HOST'),
     port: parseInt(getEnv('AUDIOSOCKET_PORT'), 10),
@@ -29,5 +22,5 @@ export const CONFIG = {
   },
   ai: {
     wsUrl: getEnv('AI_WS_URL'),
-  }
+  },
 };
